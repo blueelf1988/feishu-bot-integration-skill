@@ -28,8 +28,13 @@ description: 把飞书企业自建应用机器人完整接入自有工具/系统
 
 「权限管理」→「开通权限」→ 搜索 scope → 勾选 → 下一步（数据范围选"与应用可用范围一致"）→ 确定。
 
-最小集：`im:message`、`im:message:send_as_bot`、`im:chat:read`。
-按需加：`im:chat:create`（自动建群）、`contact:user.base:readonly` + `contact:user.id:readonly`（查 open_id）、`im:resource`（发图）、`im:chat:readonly`（读群成员）、`im:message.group_msg`（读群消息，事件推荐项）。
+最小集：`im:message`、`im:message:send_as_bot`、`im:chat:read`、`im:message.group_at_msg.include_bot:readonly`（**群里 @ 机器人能被收到，靠的就是它**）。
+
+按需加：`im:chat:create`（自动建群）、`contact:user.base:readonly` + `contact:user.id:readonly`（查 open_id、建群拉人、按人绑 Key）、`im:resource`（发图）、`im:chat:readonly`（读群成员）。
+
+**不要顺手开 `im:message.group_msg`（读群内全部消息）**：它能把整个群聊变成你的数据源，属于高权限。只有"监控群内所有发言"这类需求才需要；只是 @ 应答，用 `group_at_msg` 就够了。
+
+> 实测坑：把 `group_msg` 关掉后，如果 `group_at_msg` 没开，群里 @ 机器人会**彻底收不到事件**（事件列表里会出现"请开通以下任一权限"的告警）。两者是互斥的替代关系，关一个必须开另一个。
 
 **高权限全集与风险对照见 [references/permissions.md](references/permissions.md)**——加权限前先看那一页的"风险"列，尤其是 `im:message.group_msg`、`contact:contact:readonly`、`im:chat:moderate`。
 
@@ -126,6 +131,41 @@ Key 管理三层优先级（同一套给所有机器人共用，小H 直接复�
 
 安全要点：Key 一律**脱敏回显**（`sk-7ac3********8e9e`）；`settings.json` 落在挂载卷上（`./agent-bot-data:/app/data`），别放容器内；多环境时 `SETTINGS_PATH` 显式指定；明文落盘是临时方案，上生产前换 Fernet/KMS 加密。
 
+## 10.5 会话范围策略：对外只回指令，问答留在内部
+
+机器人一旦被拉进外部群，群里的**任何人都能 @ 它**。如果此时 LLM 自由问答是开着的，等于把一个未审核的模型回答通道开放给了外部人员——说错价格、承诺赔付、泄露内部口径，都只需要对方问一句。
+
+默认策略（推荐所有对外场景照抄）：
+
+| 会话类型 | 指令（/日报 /超时 /风险 /群 /状态） | LLM 自由问答 |
+|---|---|---|
+| 白名单群（内部群） | ✅ | ✅ |
+| 单聊（p2p） | ✅ | ✅ |
+| 其他群（含外部群） | ✅ | ❌ 回固定话术，引导去内部群或私聊 |
+
+实现只有一处判断，别散在业务代码里：
+
+```python
+LLM_GROUP_ALLOWED = [c.strip() for c in (os.getenv("LLM_GROUP_ALLOWED") or "").split(",") if c.strip()]
+LLM_P2P_ALLOWED = os.getenv("LLM_P2P_ALLOWED", "true").lower() != "false"
+
+def llm_allowed(chat_id: str, chat_type: str) -> bool:
+    if chat_type == "p2p":
+        return LLM_P2P_ALLOWED
+    return chat_id in LLM_GROUP_ALLOWED        # 只认显式白名单，别用"应用默认群"兜底
+```
+
+`LLM_GROUP_ALLOWED` 填内部群的 `chat_id`（逗号分隔可多个）。注意两点：
+
+1. **不要用"应用配置里的默认 chat_id"当白名单**——默认群往往正是那个对外告警群，一兜底就把外部群放进来了。
+2. 兜底话术要给出路，不能只说"不支持"：`本群仅支持固定指令：/日报 /超时 /风险 /群 /状态。详细问答请到内部群 @我，或直接私聊我。`
+
+`/health` 里回显当前策略，排障时一眼看清：
+
+```json
+"llm_scope": {"groups": ["oc_内部群"], "p2p": true, "other_groups": "commands_only"}
+```
+
 ## 11. 新工具接入清单（以小H 接舆情 Radar 为例）
 
 按顺序做，每步都有可验证的产物：
@@ -160,6 +200,8 @@ Key 管理三层优先级（同一套给所有机器人共用，小H 直接复�
 | 7 | 外部群里 @ 机器人 | 有回复（需已认证 + 对外共享 + 已发版） |
 | 8 | `POST /settings/me` 绑 Key 后再问 | 返回 `using:"own_key"`，回答走个人额度 |
 | 9 | `GET /settings/ui` | HTTP 200，能读能写，Key 脱敏 |
+| 10 | 内部群 @ 问开放问题 | 返回 LLM 实质回答 |
+| 11 | 外部群 @ 问同一个问题 | 返回固定指令清单，不走模型 |
 
 第 5 条是分水岭：如果回答像"收到，已记录"这种模板话术，说明 LLM 没接上，回第 10 节查 Key 解析。
 
@@ -173,6 +215,8 @@ Key 管理三层优先级（同一套给所有机器人共用，小H 直接复�
 - 机器人菜单的"发送文字消息"没有内容输入框，点击发的是**菜单名称**，网关要按关键词兜底
 - 卡片回调的 `chat_id` 在 `event.context.open_chat_id`，取 `action.chat_id` 拿不到
 - 机器人会收到自己发的消息，必须按 `sender_type == "app"` 过滤，否则死循环刷屏
+- 只开 `im:message` 不开 `group_at_msg`：任务能发不能收，群里 @ 永远没反应
+- 外部群默认允许任何人 @ 机器人，LLM 不设白名单等于把模型开放给外部
 
 ## 参考
 

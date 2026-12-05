@@ -115,6 +115,31 @@ def _llm_chat(text: str, identity: str) -> str:
 
 要点：`timeout` 必须设（飞书回调 3 秒就判失败，LLM 调用要走 `BackgroundTasks` 异步）；`temperature` 0.2~0.4，客服口径要稳不要飘；`system prompt` 里写清品牌口径、语言、不能承诺的事（价格、赔付、时效）。
 
+## 4.5 会话范围白名单（强烈建议）
+
+LLM 兜底之前必须先判断"这个会话配不配用模型"：
+
+```
+指令命中 → 命中就执行
+  → 未命中：llm_allowed() ? LLM : 固定指令清单
+```
+
+```python
+def llm_allowed(chat_id, chat_type):
+    if chat_type == "p2p":
+        return LLM_P2P_ALLOWED          # 单聊默认放行
+    return chat_id in LLM_GROUP_ALLOWED # 只认显式白名单
+```
+
+- 白名单只放内部群；外部群、临时群、客户群一律 commands_only。
+- 不要拿"应用默认 chat_id"兜底：默认群通常就是对外的告警群。
+- 兜底话术要给出路（"详细问答请到内部群 @我，或私聊我"），否则外部用户会反复试。
+- `/health` 回显策略，方便远程确认：
+
+```json
+"llm_scope": {"groups": ["oc_xxx"], "p2p": true, "other_groups": "commands_only"}
+```
+
 ## 5. 路由顺序
 
 ```

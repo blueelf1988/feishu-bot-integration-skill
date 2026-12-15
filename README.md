@@ -4,7 +4,7 @@
 
 **把飞书自建应用机器人，接成你产品里真正能干活的助手。**
 
-推卡片 · @应答 · 私聊 · 按钮回调 · LLM 自由问答 · 一套网关挂多个机器人
+推卡片 · @应答 · 私聊 · 按钮回调 · LLM 自由问答 · **智能提醒报告（合并简报卡）** · 一套网关挂多个机器人
 
 </div>
 
@@ -13,6 +13,8 @@
 ## 这是什么
 
 一个 Claude / 豆包办公可用的 Skill（也是可直接读的 SOP），把「飞书企业自建应用机器人」从零接到生产可用：建应用、开能力、配权限、配事件、配卡片回调、配菜单、发版、建群、部署网关、接大模型、做设置页、验收测试、排障。
+
+从 v1.1 起，它还带了一套**智能提醒报告**机制：所有告警先进池子，按固定时段合并成一张卡片，每天最多 3 张——给营销工具接飞书提醒时，这是默认形态，不要一条一条推。
 
 它不是一篇概念介绍，而是**在一套真实客服系统上跑通之后反向沉淀的操作手册**——小C（客服告警 + 对话助手）就是照它配出来的，`scripts/feishu_bot_full.py` 就是线上正在跑的那份网关代码。
 
@@ -154,21 +156,74 @@ LLM_P2P_ALLOWED=true
 
 超 3 秒判失败，所以耗时逻辑一律丢进后台任务，先回 toast 再干活。
 
+### 示例 F｜别再一条条推了，合并成一张日报卡
+
+这是给营销工具（品牌增长看板、口碑雷达、EDM、客服台、店铺脚本）接飞书提醒时的**默认做法**。
+
+```
+❌ 逐条推：一天 40 条「待审批」「超时」「风险」，第三天被静音
+✅ 合并卡：一天 3 张，抬头就是当日数字，点按钮进看板看明细
+```
+
+```python
+import sys; sys.path.insert(0, "scripts")
+from feishu_digest import DigestEngine
+
+eng = DigestEngine(title="口碑雷达", dashboard_url="https://radar.example.com/inbox")
+
+# 业务侧只入池，绝不直接发
+eng.enqueue("risk",   key=f"post:{pid}", title="Reddit", level="warn",
+            summary="3 条负评集中在「续航」", metric="负面占比 18% ↑6pt", link=url)
+eng.enqueue("metric", key="metric:conversion", title="Shopify 转化率",
+            summary="近 7 天 1.82%，低于基线 2.35%", metric="↓0.53pt / 7d")
+
+eng.run_forever()   # 容器内常驻，60s 一次 tick；或宿主机 cron 每 5 分钟跑 tick
+```
+
+渲染出来是这样：
+
+```
+🟥 口碑雷达 · 12-14 18:00 · 风险 3 · 指标异动 2 · 待办 1
+风险与投诉 3 条
+· r/smartrings 3 条负评集中在「续航」  `负面占比 18% ↑6pt`  [查看]
+指标异动 2 条
+· Shopify 转化率 · 近 7 天 1.82%，低于基线 2.35%  `↓0.53pt / 7d`
+待办积压 1 条
+· 待审批草稿 · 286 份积压，今日新增 12  `积压 3.4 天`
+[打开看板]
+每天最多 3 张 · 固定时段 09:30 / 14:00 / 18:00 · 数据截至 18:00
+```
+
+不装 SDK、不写凭证也能先看效果：
+
+```bash
+python3 scripts/feishu_digest.py demo                # 渲染预览
+python3 scripts/feishu_digest.py status              # 池子 / 今日额度 / 下一时段
+python3 scripts/feishu_digest.py add --kind risk --key conv:387 --summary "威胁拒付" --level danger
+python3 scripts/feishu_digest.py send                # 合并发一张（第 4 次会被 daily_cap 拦住）
+```
+
+三条纪律（违反任何一条，合并就失效）：**只入池不直接发**、**一天最多 3 张**、**同 key 只留最新一条**。设计细节与各工具适配表见 [references/digest-notify.md](references/digest-notify.md)。
+
 ## 目录结构
 
 ```
 feishu-bot-integration/
-├── SKILL.md                     # 13 章主 SOP：从选路径到验收矩阵
+├── SKILL.md                     # 14 章主 SOP：从选路径到验收矩阵到提醒报告
 ├── README.md                    # 你正在看的这份
 ├── references/
 │   ├── permissions.md           # 权限清单 + 高权限风险表 + 认证三种路径 + 能力边界
 │   ├── gateway-api.md           # token、发消息、卡片 JSON、事件与回调结构
 │   ├── llm-gateway.md           # LLM 接入、Key 三层解析、settings 接口、设置页
-│   └── pitfalls.md              # 排障对照表（症状 → 原因 → 修法）
+│   ├── pitfalls.md              # 排障对照表（症状 → 原因 → 修法）
+│   └── digest-notify.md         # 智能提醒报告规范：合并卡 / 额度 / 指标口径 / 适配表 / 反模式
 └── scripts/
     ├── feishu_send.py           # 推送/测试 CLI：chats / text / card / event
     ├── feishu_bot.py            # 最小网关骨架（约 200 行），快速验证用
-    └── feishu_bot_full.py       # 生产版网关：多应用 + 卡片回调 + 指令 + LLM + settings
+    ├── feishu_bot_full.py       # 生产版网关：多应用 + 卡片回调 + 指令 + LLM + settings
+    └── feishu_digest.py         # 智能提醒报告引擎：池化 + 时段 + 每日上限 + 去重 + 渲染
+examples/
+└── marketing_digest_example.py  # 营销工具接入示例（指标异动 / 口碑风险 / 任务完成）
 ```
 
 ## 配置速查
@@ -181,6 +236,13 @@ feishu-bot-integration/
 | `FEISHU_VERIFY_TOKEN` | 事件订阅校验 token（可选） |
 | `LLM_API_KEY` / `LLM_API_BASE` / `LLM_MODEL` | 默认大模型额度 |
 | `SETTINGS_PATH` | settings.json 落盘路径，**必须挂卷**，否则重建即丢 |
+| `DIGEST_POOL` | 提醒池 JSON 路径，**必须挂卷**，否则重建当天数字归零 |
+| `DIGEST_SLOTS` | 合并发送时段，默认 `09:30,14:00,18:00` |
+| `DIGEST_MAX_PER_DAY` | 每天最多几张合并卡，默认 `3`（硬上限，超了不发） |
+| `DIGEST_TTL_HOURS` | 同一 key 多久内不重复进卡，默认 `8` |
+| `DIGEST_TZ` | 跨天与时段判定时区，默认 `Asia/Shanghai` |
+| `DIGEST_TITLE` | 卡片标题前缀，填产品/店铺名 |
+| `DASHBOARD_URL` | 卡片按钮跳转地址，留空则不放按钮 |
 
 ## 常见坑（完整版见 references/pitfalls.md）
 
@@ -215,6 +277,19 @@ feishu-bot-integration/
 - 明文落盘只是临时方案，上生产前换 Fernet/KMS，或改成"每人自带 Key、服务端不存"。
 - 开了 `im:message.group_msg` 就等于把群聊变成可读数据源，服务端必须做群白名单。
 - `X-User-Identity` 是自称身份、无强鉴权，仅限内部工具；对外开放要换签名 token 或登录态。
+
+## 更新记录
+
+**v1.1** — 新增「智能提醒报告」（合并简报卡）
+- `scripts/feishu_digest.py`：池化 + 固定时段 + 每日硬上限 + 同 key 去重 + 卡片渲染 + CLI（纯标准库）
+- `references/digest-notify.md`：设计规范（为什么合并 / 五类信号 / 卡片信息架构 / 额度策略 / 指标口径 / 各工具适配表 / 反模式）
+- `examples/marketing_digest_example.py`：营销工具接入示例
+- `SKILL.md` 增第 14 章，验收矩阵补 3 条；`.env.example` 补 `DIGEST_*`
+
+**v1.0** — 首次发布
+- 14 章接入 SOP（建应用 → 权限 → 事件 → 回调 → 菜单 → 发版 → 建群 → 网关 → LLM → 验收 → 排障）
+- 生产版多应用网关 `scripts/feishu_bot_full.py`
+- 会话范围白名单 `group_at_msg` 说明
 
 ## License
 

@@ -1,6 +1,6 @@
 ---
 name: feishu-bot-integration
-description: 把飞书企业自建应用机器人完整接入自有工具/系统，覆盖建应用、开能力、配权限（含高权限全集与风险）、事件订阅、卡片回调、机器人菜单、发版、建群/入群、服务端多应用网关、LLM 自由问答与 API Key 管理（管理员默认 Key + 用户自助绑 Key）、后台设置页、测试矩阵与排障。当用户说"把飞书机器人接进来""配小C/小H 机器人""飞书告警推送""机器人收不到消息""机器人进外部群""让机器人能自由问答""出一份飞书 Bot 配置 SOP"时使用。
+description: 把飞书企业自建应用机器人完整接入自有工具/系统，覆盖建应用、开能力、配权限（含高权限全集与风险）、事件订阅、卡片回调、机器人菜单、发版、建群/入群、服务端多应用网关、LLM 自由问答与 API Key 管理（管理员默认 Key + 用户自助绑 Key）、后台设置页、智能提醒报告（合并简报卡 / 限频 / 指标口径）、测试矩阵与排障。当用户说"把飞书机器人接进来""配小C/小H 机器人""飞书告警推送""推送太频繁了""告警合并成一张卡""给我做每日简报""机器人收不到消息""机器人进外部群""让机器人能自由问答""出一份飞书 Bot 配置 SOP""给营销工具加飞书提醒"时使用。
 ---
 
 # 飞书机器人接入（通用 SOP）
@@ -202,6 +202,9 @@ def llm_allowed(chat_id: str, chat_type: str) -> bool:
 | 9 | `GET /settings/ui` | HTTP 200，能读能写，Key 脱敏 |
 | 10 | 内部群 @ 问开放问题 | 返回 LLM 实质回答 |
 | 11 | 外部群 @ 问同一个问题 | 返回固定指令清单，不走模型 |
+| 12 | `feishu_digest.py add` 同 key 连入 3 次 | `status` 仍为 1 条，`hits=3` |
+| 13 | `feishu_digest.py send` 连发 4 次 | 第 4 次返回 `daily_cap`，群里只有 3 张卡 |
+| 14 | 次日首次 `status` | `sent_today` 归零，`slots_done` 清空 |
 
 第 5 条是分水岭：如果回答像"收到，已记录"这种模板话术，说明 LLM 没接上，回第 10 节查 Key 解析。
 
@@ -218,12 +221,99 @@ def llm_allowed(chat_id: str, chat_type: str) -> bool:
 - 只开 `im:message` 不开 `group_at_msg`：任务能发不能收，群里 @ 永远没反应
 - 外部群默认允许任何人 @ 机器人，LLM 不设白名单等于把模型开放给外部
 
+## 14. 智能提醒报告（营销工具默认推送形态）
+
+**如果你的工具会"主动告诉人点什么"，默认就该走这一节，而不是一条一条 push。**
+
+逐条推的结局是固定的：第一周新鲜，第二周嫌吵，第三周静音，然后所有告警一起失效。合并卡牺牲一点实时性，换来的是"每天都有人看"。
+
+### 14.1 三条纪律
+
+1. **只入池，不直接发**。业务代码里禁止出现 `send_card`，一律 `enqueue`。
+2. **一天最多 3 张，时段固定**。超了返回 `daily_cap`，不发送，留到下一个时段。
+3. **同 key 只留最新一条**。同一封邮件、同一个 SKU、同一场活动，反复触发就是一张卡的 `hits` 加一。
+
+### 14.2 五类信号
+
+| kind | 分区 | 进什么 |
+|---|---|---|
+| `risk` | 风险与投诉 | 拒付、律师函、KOL 公开吐槽、店铺被限流 |
+| `metric` | 指标异动 | 转化率跌破基线、ROAS 环比跌、差评率超阈值 |
+| `backlog` | 待办积压 | 待审草稿、待回工单、待审素材的数量与最老时长 |
+| `channel` | 通道异常 | 数据 3 小时没更新、EDM 退信率超限、API 401 |
+| `task` | 任务完成 | 周报生成完、活动发完、批量上架完成 |
+
+### 14.3 卡片长什么样
+
+```
+🟥 口碑雷达 · 12-14 18:00 · 风险 3 · 指标异动 2 · 待办 1
+风险与投诉 3 条
+· r/smartrings 3 条负评集中在「续航」  `负面占比 18% ↑6pt`  [查看]
+指标异动 2 条
+· Shopify 转化率 · 近 7 天 1.82%，低于基线 2.35%  `↓0.53pt / 7d`
+待办积压 1 条
+· 待审批草稿 · 286 份积压，今日新增 12  `积压 3.4 天`
+[打开看板]
+每天最多 3 张 · 固定时段 09:30 / 14:00 / 18:00 · 数据截至 18:00
+```
+
+标题只放数字不放结论；每条一行；每区最多 6–8 条，超出写"另有 N 条，进看板"；脚注必须写清额度和数据截止时间。
+
+### 14.4 直接复用 `scripts/feishu_digest.py`
+
+纯标准库，无第三方依赖，一个类搞定池化 + 时段 + 上限 + 去重 + 渲染：
+
+```python
+import sys; sys.path.insert(0, "scripts")
+from feishu_digest import DigestEngine
+
+eng = DigestEngine(title="口碑雷达", dashboard_url="https://radar.example.com/inbox")
+
+eng.enqueue("risk", key=f"post:{pid}", title="Reddit", level="warn",
+            summary="3 条负评集中在「续航」", metric="负面占比 18% ↑6pt",
+            link=post_url)
+
+eng.run_forever()          # 容器内常驻；或 cron 每 5 分钟跑 `feishu_digest.py tick`
+```
+
+CLI 自测（不需要凭证）：
+
+```bash
+python3 scripts/feishu_digest.py demo      # 看渲染效果
+python3 scripts/feishu_digest.py status    # 池子 / 今日额度 / 下一个时段
+python3 scripts/feishu_digest.py add --kind risk --key conv:387 --summary "威胁拒付" --level danger
+python3 scripts/feishu_digest.py send      # 手动合并发一张（仍受每日上限约束）
+```
+
+### 14.5 指标口径（报告可信度的全部）
+
+- **窗口**：`近 7 天` / `近 24h` / `本周至今`，不写"下降"了事
+- **对比对象**：`1.82% vs 基线 2.35%`，而不是裸的 `-0.53pt`
+- **样本量下限**：n < 10 不下结论，写"样本不足，仅记录"
+- **阈值判定**：`abs(delta) >= 阈值` 或 `z-score >= 2`，阈值放配置不写死
+
+口径改了必须在脚注说明，否则第二天就有人拿旧数来对账。
+
+### 14.6 验收
+
+- `demo` 渲染分区与数字正确
+- 同 key 连入 3 次 → `status` 里仍是一条，`hits=3`
+- 发一张后池子清空、`sent_today +1`
+- 连发第 4 次返回 `{"reason": "daily_cap"}`
+- 次日 `status` 自动归零（按 `DIGEST_TZ`）
+- 池子文件在挂载卷上，容器重启后当天数字不丢
+
+完整设计说明、各工具适配表、反模式清单见 [references/digest-notify.md](references/digest-notify.md)。
+
 ## 参考
 
 - [references/permissions.md](references/permissions.md) — 权限清单（含高权限风险）、免审规则、申请路径
 - [references/gateway-api.md](references/gateway-api.md) — token、发消息、卡片 JSON、事件与回调结构
 - [references/llm-gateway.md](references/llm-gateway.md) — LLM 接入、Key 分层、settings 接口与设置页
 - [references/pitfalls.md](references/pitfalls.md) — 排障对照表
+- [references/digest-notify.md](references/digest-notify.md) — 智能提醒报告设计规范（合并卡 / 额度 / 指标口径 / 各工具适配 / 反模式）
+- [scripts/feishu_digest.py](scripts/feishu_digest.py) — 合并简报引擎（池化 + 时段 + 每日上限 + 去重 + 渲染），营销工具默认复用
+- [examples/marketing_digest_example.py](examples/marketing_digest_example.py) — 营销工具接入示例（指标异动 / 口碑风险 / 任务完成）
 - [scripts/feishu_send.py](scripts/feishu_send.py) — 推送/测试 CLI
 - [scripts/feishu_bot.py](scripts/feishu_bot.py) — 最小网关骨架
 - [scripts/feishu_bot_full.py](scripts/feishu_bot_full.py) — 生产版网关（多应用 + 卡片 + LLM + settings），直接复用
